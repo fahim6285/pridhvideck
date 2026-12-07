@@ -1,0 +1,456 @@
+/* App: data loading, input, labels, search, info card, tours, layers UI */
+(function (E) {
+  'use strict';
+  const { DEG, R, V, clamp, lerp, smooth } = E;
+  const $ = (id) => document.getElementById(id);
+  const canvas = $('gl'), st = E.cam;
+  const prog = (f, m) => { $('lbar').style.width = (f * 100) + '%'; if (m) $('lmsg').textContent = m; };
+  const j = (u) => fetch(u).then(r => { if (!r.ok) throw new Error(u); return r.json(); });
+  const b = (u) => fetch(u + '.txt').then(r => { if (!r.ok) throw new Error(u); return r.text(); }).then(async (t) => { // gzip + base64 packed binary
+    const bin = atob(t), u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  });
+  const im = (u) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error(u)); i.src = u; });
+  E.layers.landmarks = true; E.layers.labels = true; E.layers.peaks = true; E.layers.airports = true;
+
+  /* ---------- features ---------- */
+  const F = []; const byType = {};
+  function addF(o) { if (!o.name) return o; o.name = String(o.name); o.dir = E.dirLL(o.lat * DEG, o.lon * DEG); o.p = V.mul(o.dir, R); o.id = F.length; F.push(o); (byType[o.type] || (byType[o.type] = [])).push(o); return o; }
+  const fmtPop = (n) => n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + ' million' : n >= 1e3 ? Math.round(n / 1e3) + ',' + String(Math.round(n % 1e3)).padStart(3, '0').slice(0, 3) : String(n);
+  const fmtNum = (n) => Math.round(n).toLocaleString('en-US');
+  function fmtLL(lat, lon) { return Math.abs(lat).toFixed(4) + '° ' + (lat >= 0 ? 'N' : 'S') + ', ' + Math.abs(lon).toFixed(4) + '° ' + (lon >= 0 ? 'E' : 'W'); }
+  const fmtDist = (km) => km >= 100 ? fmtNum(km) + ' km' : km >= 1 ? km.toFixed(1) + ' km' : Math.round(km * 1000) + ' m';
+
+  function ingest(D) {
+    for (const c of D.countries) addF({ type: 'country', name: c[0], lat: c[1], lon: c[2], pop: c[3], rank: c[4], sub: c[5], iso: c[6] });
+    for (const r of D.regions.marine) addF({ type: r[3] === 'ocean' ? 'ocean' : 'marine', name: r[0], lat: r[1], lon: r[2], kind: r[3], rank: r[4] });
+    for (const r of D.regions.land) addF({ type: 'land', name: r[0], lat: r[1], lon: r[2], kind: r[3], rank: r[4] });
+    const seen = new Set();
+    for (const p of D.places) { seen.add(p[0] + '|' + Math.round(p[1] * 4) + '|' + Math.round(p[2] * 4)); addF({ type: 'city', name: p[0], lat: p[1], lon: p[2], pop: p[3], country: p[4], admin: p[5] }); }
+    for (const p of D.places2) { const k = p[0] + '|' + Math.round(p[1] * 4) + '|' + Math.round(p[2] * 4); if (seen.has(k)) continue; addF({ type: 'city', name: p[0], lat: p[1], lon: p[2], pop: p[3], country: p[4], admin: p[5] }); }
+    for (const p of D.peaks) addF({ type: 'peak', name: p[0], lat: p[1], lon: p[2], elev: p[3], kind: p[4] });
+    for (const p of D.volcanoes) addF({ type: 'volcano', name: p[0], lat: p[1], lon: p[2], elev: p[3], kind: p[4], country: p[5], status: (p[6] || '').trim() });
+    for (const p of D.airports) addF({ type: 'airport', name: p[0], lat: p[1], lon: p[2], code: p[3], size: p[4] });
+    for (const p of D.ports) addF({ type: 'port', name: p[0], lat: p[1], lon: p[2] });
+    for (const L of E.LANDMARKS) addF({ type: 'landmark', name: L.name, lat: L.lat, lon: L.lon, sub: L.sub, h: L.h, id2: L.id });
+    // peaks that are mountains shouldn't double as volcano markers: nothing else needed
+  }
+
+  /* ---------- labels ---------- */
+  const labelsEl = $('labels'), pool = new Map();
+  let shown = [];
+  function popMinFor(W) { return 5e6 * Math.pow(W / 6000, 1.4); }
+  function wantLabel(f, W, rng) {
+    switch (f.type) {
+      case 'country': return rng > 650 && rng < 16000 ? clamp((rng - 650) / 500, 0, 1) * (rng > 9000 ? clamp((16000 - rng) / 4000, 0, 1) : 1) * (0.8 + 0.2 * clamp(f.rank / 5, 0, 1)) : 0;
+      case 'ocean': return rng > 3500 ? clamp((rng - 3500) / 2500, 0, 1) * clamp((60000 - rng) / 20000, 0, 1) : 0;
+      case 'marine': return W < 20000 / Math.pow(2, f.rank * 0.8) + 300 && W > 12 ? 1 : 0;
+      case 'land': return W < 11000 / Math.pow(2, f.rank * 0.9) + 100 && W > 8 ? 1 : 0;
+      case 'city': return f.pop > popMinFor(W) && W < 9000 ? 1 : 0;
+      case 'peak': return W < 400 + f.elev * 0.9 && W > 3 ? 1 : 0;
+      case 'volcano': return W < 600 + (f.elev > 0 ? f.elev * 0.1 : 0) && W > 3 && E.layers.peaks ? 1 : 0;
+      case 'airport': return W < (f.size === 'large' ? 1200 : f.size === 'mid' ? 450 : 200) && W > 1 ? 1 : 0;
+      case 'port': return W < 160 && W > 1 ? 1 : 0;
+      case 'landmark': return W < 2400 && E.layers.landmarks ? 1 : 0;
+    }
+    return 0;
+  }
+  const prioOf = (f) => ({ landmark: 100, country: 90, ocean: 80, city: 20 + Math.log10(f.pop + 10) * 8, marine: 55 - (f.rank || 0), land: 48 - (f.rank || 0), peak: 45 + f.elev / 400, volcano: 38, airport: f.size === 'large' ? 40 : 28, port: 24 })[f.type] || 10;
+  const hCache = new Map();
+  function surfaceP(f) {
+    let h = f.type === 'peak' || f.type === 'volcano' ? Math.max(f.elev, 0) / 1000 : (f.type === 'city' || f.type === 'airport' || f.type === 'landmark') && st.alt < 400 ? (hCache.has(f.id) ? hCache.get(f.id) : (hCache.set(f.id, E.groundKm(f.lat * DEG, f.lon * DEG, 0.4)), hCache.get(f.id))) : 0;
+    const k = R + h * st.exag; return [f.dir[0] * k, f.dir[1] * k, f.dir[2] * k];
+  }
+  function updateLabels() {
+    const vis = E.layers.labels;
+    if (!vis) { for (const [k, el] of pool) { el.style.display = 'none'; } shown = []; return; }
+    const W = st.range * 1.15, rng = st.range, cl = V.len(st.C);
+    const cands = [];
+    const camDir = V.mul(st.C, 1 / cl);
+    for (const f of F) {
+      const w = wantLabel(f, W, rng); if (w <= 0) continue;
+      const dd = V.dot(camDir, f.dir);
+      if (dd < R / cl - 0.02) continue; // beyond horizon
+      cands.push([f, w]);
+    }
+    const out = [];
+    for (const [f, w] of cands) {
+      const P = surfaceP(f); if (!E.visibleFromCam(P)) continue;
+      const q = E.project(P); if (!q.ok) continue;
+      // fade labels hugging the horizon
+      const nrm = f.dir, toC = V.norm(V.sub(st.C, P)), grazing = V.dot(nrm, toC);
+      if (grazing < 0.06) continue;
+      out.push({ f, x: q.x, y: q.y, w, pr: prioOf(f) * (0.6 + 0.4 * clamp(grazing * 2, 0, 1)) + (f.type === 'country' ? 0 : 0) });
+    }
+    out.sort((a, b) => b.pr - a.pr);
+    const boxes = [], keep = [], max = innerWidth < 700 ? 55 : 120;
+    for (const o of out) {
+      if (keep.length >= max) break;
+      const f = o.f, size = f.type === 'country' ? 8.6 * (f.name.length) + 14 : f.type === 'ocean' ? 14 * f.name.length : 6.4 * f.name.length + 18;
+      const h = f.type === 'ocean' ? 22 : 17, pad = f.type === 'country' || f.type === 'ocean' ? 14 : 3;
+      const x0 = (f.type === 'country' || f.type === 'ocean' || f.type === 'marine' ? o.x - size / 2 : o.x - 6) , y0 = o.y - h / 2;
+      let hit = false;
+      for (const bx of boxes) if (x0 < bx[2] + pad && x0 + size > bx[0] - pad && y0 < bx[3] + 2 && y0 + h > bx[1] - 2) { hit = true; break; }
+      if (hit) continue;
+      boxes.push([x0, y0, x0 + size, y0 + h]); o.x0 = x0; o.y0 = y0; keep.push(o);
+    }
+    const used = new Set();
+    for (const o of keep) {
+      const f = o.f; let el = pool.get(f.id);
+      if (!el) {
+        el = document.createElement('div'); el.className = 'lb ' + (f.type === 'city' ? 'city' + (f.pop > 3e6 ? ' big' : '') : f.type === 'ocean' ? 'ocean' : f.type);
+        const txt = f.type === 'peak' ? f.name + ' · ' + fmtNum(f.elev) + ' m' : f.type === 'airport' ? f.name + (f.code ? ' (' + f.code + ')' : '') : f.name;
+        el.innerHTML = (['country', 'ocean', 'marine', 'land'].includes(f.type) ? '' : '<i></i>') + txt.replace(/</g, '&lt;');
+        labelsEl.appendChild(el); pool.set(f.id, el);
+      }
+      el.style.display = 'block'; el.style.opacity = o.w; el.style.transform = 'translate(' + (o.x0).toFixed(1) + 'px,' + (o.y0).toFixed(1) + 'px)'; used.add(f.id);
+    }
+    for (const [id, el] of pool) if (!used.has(id)) { if (el.style.display !== 'none') el.style.display = 'none'; }
+    if (pool.size > 700) { let n = 0; for (const [id, el] of pool) { if (!used.has(id)) { el.remove(); pool.delete(id); if (++n > 300) break; } } }
+    shown = keep;
+  }
+
+  /* ---------- UI helpers ---------- */
+  const toast = (m, ms) => { const t = $('toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), ms || 3200); };
+  let touched = false;
+  function interact() { touched = true; E.inertia = E.inertia; }
+
+  /* ---------- input ---------- */
+  const ptrs = new Map(); let mode = null, grab = null, lastMove = null, dragged = 0, downAt = null;
+  function hitAt(x, y) { return E.rayHit(x, y); }
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  canvas.addEventListener('pointerdown', (e) => {
+    canvas.focus(); canvas.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, px: e.clientX, py: e.clientY });
+    interact(); E.inertia = null; st.fly = null; E.zoomAnchor = null; st.goal = st.range;
+    if (ptrs.size === 1) {
+      dragged = 0; downAt = { x: e.clientX, y: e.clientY, t: performance.now() };
+      mode = (e.button === 2 || e.button === 1 || e.ctrlKey || e.shiftKey) ? 'rot' : 'pan';
+      if (mode === 'pan') { const h = hitAt(e.clientX, e.clientY); grab = h.hit ? h.dir : null; lastMove = null; }
+      canvas.classList.add('drag');
+    } else if (ptrs.size === 2) { mode = 'pinch'; const [a, c] = [...ptrs.values()]; pinch = { d: Math.hypot(a.x - c.x, a.y - c.y), ang: Math.atan2(c.y - a.y, c.x - a.x), my: (a.y + c.y) / 2 }; }
+  });
+  let pinch = null;
+  canvas.addEventListener('pointermove', (e) => {
+    const p = ptrs.get(e.pointerId); mouse.x = e.clientX; mouse.y = e.clientY; mouse.dirty = true;
+    if (!p) return;
+    const dx = e.clientX - p.x, dy = e.clientY - p.y; p.x = e.clientX; p.y = e.clientY; dragged += Math.abs(dx) + Math.abs(dy);
+    if (mode === 'pan' && ptrs.size === 1) {
+      if (!grab) { // started off-globe: try again
+        const h = hitAt(e.clientX, e.clientY); if (h.hit) grab = h.dir; return;
+      }
+      E.frameVectors();
+      const h = hitAt(e.clientX, e.clientY);
+      if (h.hit) {
+        const Bv = h.dir, A = grab; const ax = V.cross(Bv, A), s = V.len(ax), c = V.dot(Bv, A), ang = Math.atan2(s, c);
+        if (s > 1e-12) {
+          const axis = V.mul(ax, 1 / s); E.rotateAbout(axis, ang);
+          const now = performance.now(); if (lastMove && now - lastMove.t < 80) { const dt = Math.max((now - lastMove.t) / 1000, 0.004); lastMove.rate = lastMove.rate * 0.5 + (ang / dt) * 0.5; lastMove.axis = axis; } else lastMove = { rate: 0, axis, t: now };
+          lastMove.t = now;
+        }
+      }
+    } else if (mode === 'rot' && ptrs.size === 1) {
+      st.heading += dx * 0.0055; st.tilt = clamp(st.tilt - dy * 0.0045, 0, 85 * DEG);
+    } else if (mode === 'pinch' && ptrs.size === 2) {
+      const [a, c] = [...ptrs.values()]; const d = Math.hypot(a.x - c.x, a.y - c.y), ang = Math.atan2(c.y - a.y, c.x - a.x), my = (a.y + c.y) / 2;
+      if (pinch.d > 8) { const k = pinch.d / d; st.range = clamp(st.range * k, st.minRange, st.maxRange); st.goal = st.range; }
+      let da = ang - pinch.ang; da = Math.atan2(Math.sin(da), Math.cos(da)); st.heading -= da;
+      st.tilt = clamp(st.tilt - (my - pinch.my) * 0.004, 0, 85 * DEG);
+      pinch = { d, ang, my };
+    }
+  });
+  function endPtr(e) {
+    const had = ptrs.has(e.pointerId); ptrs.delete(e.pointerId); if (!had) return;
+    if (ptrs.size === 0) {
+      canvas.classList.remove('drag');
+      if (mode === 'pan' && lastMove && performance.now() - lastMove.t < 70 && lastMove.rate > 0.02 && dragged > 12) E.inertia = { axis: lastMove.axis, rate: clamp(lastMove.rate, 0, 3) };
+      if (dragged < 6 && downAt && performance.now() - downAt.t < 450 && e.type === 'pointerup' && e.button === 0) clickAt(e.clientX, e.clientY);
+      mode = null; grab = null;
+    } else if (ptrs.size === 1) { mode = 'pan'; const q = [...ptrs.values()][0]; const h = hitAt(q.x, q.y); grab = h.hit ? h.dir : null; }
+  }
+  canvas.addEventListener('pointerup', endPtr); canvas.addEventListener('pointercancel', endPtr);
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault(); interact(); st.fly = null; E.inertia = null;
+    let d = e.deltaY; if (e.deltaMode === 1) d *= 33; else if (e.deltaMode === 2) d *= 600;
+    d = clamp(d, -240, 240);
+    if (e.ctrlKey && !e.metaKey && Math.abs(e.deltaY) < 50) d *= 4; // trackpad pinch
+    const k = Math.exp(d * 0.0017); const h = hitAt(e.clientX, e.clientY);
+    const ng = clamp(st.goal * k, st.minRange, st.maxRange);
+    if (d < 0 && h.hit) E.zoomAnchor = h.dir; else if (d > 0) E.zoomAnchor = null;
+    st.goal = ng;
+  }, { passive: false });
+  canvas.addEventListener('dblclick', (e) => {
+    const h = hitAt(e.clientX, e.clientY); if (!h.hit) return; const ll = E.llDir(h.dir);
+    E.flyTo({ lat: ll.lat / DEG, lon: ll.lon / DEG, range: Math.max(st.range * 0.32, st.minRange * 2) });
+  });
+  const keys = new Set();
+  window.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT') return;
+    keys.add(e.key.toLowerCase()); interact();
+    if (e.key === 'n' || e.key === 'N') E.flyTo({ dir: st.T, range: st.range, heading: 0, tilt: st.tilt / DEG });
+    if (e.key === 'r' || e.key === 'R') E.flyTo({ dir: st.T, range: st.range, heading: st.heading / DEG, tilt: 0 });
+    if (e.key === 'Escape') { hideCard(); closePanels(); }
+  });
+  window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+  E.hooks.push((dt) => {
+    if (!keys.size) return;
+    const sp = st.range / R * 0.9 * dt * (keys.has('shift') ? 2.5 : 1);
+    let fwd = 0, side = 0;
+    if (keys.has('arrowup') || keys.has('w')) fwd += 1; if (keys.has('arrowdown') || keys.has('s')) fwd -= 1;
+    if (keys.has('arrowright') || keys.has('d')) side += 1; if (keys.has('arrowleft') || keys.has('a')) side -= 1;
+    if (fwd || side) { E.frameVectors(); const dir = V.add(V.mul(st.hv, fwd), V.mul(V.cross(st.hv, st.T), -side)); const axis = V.cross(st.T, V.norm(dir)); E.rotateAbout(V.norm(axis), sp * 1.4); st.fly = null; E.inertia = null; }
+    if (keys.has('q')) st.heading -= dt * 1.2; if (keys.has('e')) st.heading += dt * 1.2;
+    if (keys.has('+') || keys.has('=')) st.goal = clamp(st.goal * Math.exp(-dt * 1.6), st.minRange, st.maxRange);
+    if (keys.has('-') || keys.has('_')) st.goal = clamp(st.goal * Math.exp(dt * 1.6), st.minRange, st.maxRange);
+    if (keys.has('pageup')) st.tilt = clamp(st.tilt + dt, 0, 85 * DEG); if (keys.has('pagedown')) st.tilt = clamp(st.tilt - dt, 0, 85 * DEG);
+  });
+  $('zin').onclick = () => { interact(); st.fly = null; st.goal = clamp(st.goal * 0.5, st.minRange, st.maxRange); };
+  $('zout').onclick = () => { interact(); st.fly = null; st.goal = clamp(st.goal * 2, st.minRange, st.maxRange); };
+  $('tilt').onclick = () => { interact(); const t = st.tilt > 20 * DEG ? 0 : Math.min(62, 50) ; E.flyTo({ dir: st.T, range: st.range, heading: st.heading / DEG, tilt: st.tilt > 20 * DEG ? 0 : t }); };
+  $('compass').onclick = () => { interact(); E.flyTo({ dir: st.T, range: st.range, heading: ((st.heading / DEG + 180) % 360 + 360) % 360 - 180 > 0 ? 0 : 0, tilt: st.tilt / DEG }); };
+
+  /* ---------- mouse readout ---------- */
+  const mouse = { x: innerWidth / 2, y: innerHeight / 2, dirty: true };
+  let rd = { lat: 0, lon: 0, ok: false };
+  function updateReadout() {
+    const h = hitAt(mouse.x, mouse.y);
+    if (h.hit) {
+      const ll = E.llDir(h.dir); rd = { lat: ll.lat / DEG, lon: ll.lon / DEG, ok: true, dir: h.dir };
+      $('rlat').textContent = Math.abs(rd.lat).toFixed(4) + '° ' + (rd.lat >= 0 ? 'N' : 'S'); $('rlon').textContent = Math.abs(rd.lon).toFixed(4) + '° ' + (rd.lon >= 0 ? 'E' : 'W');
+      const g = E.groundKm(ll.lat, ll.lon, st.range < 6 ? 0.012 : st.range < 60 ? 0.05 : 0.5) * 1000;
+      $('rel').textContent = E.isLand(ll.lat, ll.lon) ? fmtNum(g) + ' m' : 'sea level';
+    } else { rd.ok = false; $('rlat').textContent = $('rlon').textContent = $('rel').textContent = '–'; }
+    const a = st.alt - (st.gCam || 0); $('ralt').textContent = a >= 100 ? fmtNum(st.alt) + ' km' : a >= 1 ? a.toFixed(1) + ' km' : Math.max(1, Math.round(a * 1000)) + ' m';
+    $('rfps').textContent = Math.round(E.fps) + ' fps';
+  }
+  function updateScale() {
+    const th = Math.tan(E.camera.fov * DEG / 2), kmpp = 2 * th * st.range / canvas.clientHeight;
+    const target = kmpp * 110, mag = Math.pow(10, Math.floor(Math.log10(target))); let s = mag; for (const m of [1, 2, 5, 10]) if (mag * m <= target) s = mag * m;
+    $('sbar').style.width = Math.max(20, s / kmpp) + 'px'; $('stxt').textContent = fmtDist(s);
+  }
+
+  /* ---------- picking + info card ---------- */
+  function nearestShown(x, y, rad) {
+    let best = null, bd = rad * rad;
+    for (const o of shown) { const f = o.f; if (f.type === 'ocean') continue; const dx = o.x - x, dy = o.y - y, d = dx * dx + dy * dy; if (d < bd) { bd = d; best = f; } }
+    return best;
+  }
+  function nearestCityTo(lat, lon) {
+    let best = null, bd = 1e12;
+    for (const f of byType.city) { if (Math.abs(f.lat - lat) > 3) continue; const d = E.gcDist(lat * DEG, lon * DEG, f.lat * DEG, f.lon * DEG); if (d < bd && f.pop > 20000) { bd = d; best = f; } }
+    return best && { f: best, d: bd };
+  }
+  function typeLabel(f) { return ({ country: 'Country', ocean: 'Ocean', marine: f.kind ? f.kind[0].toUpperCase() + f.kind.slice(1) : 'Water feature', land: f.kind ? f.kind[0].toUpperCase() + f.kind.slice(1) : 'Feature', city: 'Populated place', peak: 'Mountain', volcano: 'Volcano', airport: 'Airport', port: 'Port', landmark: 'Landmark' })[f.type]; }
+  let cardTarget = null;
+  function showCard(f, ll) {
+    const kv = [];
+    const lat = f ? f.lat : ll.lat, lon = f ? f.lon : ll.lon;
+    const g = E.groundKm(lat * DEG, lon * DEG, 0.05) * 1000;
+    let title, sub;
+    if (f) {
+      title = f.name; sub = typeLabel(f) + (f.country ? ' · ' + f.country : '') + (f.admin ? ' · ' + f.admin : '') + (f.type === 'landmark' ? ' · ' + f.sub : '') + (f.type === 'country' ? ' · ' + f.sub : '');
+      kv.push(['Position', fmtLL(lat, lon)]);
+      if (f.pop) kv.push(['Population', fmtNum(f.pop)]);
+      if (f.type === 'peak' || f.type === 'volcano') { if (f.elev > 0) kv.push(['Summit', fmtNum(f.elev) + ' m (' + fmtNum(f.elev * 3.28084) + ' ft)']); if (f.kind && f.type === 'volcano') kv.push(['Type', f.kind]); if (f.status) kv.push(['Last known', f.status]); }
+      else if (f.type !== 'ocean' && f.type !== 'marine') kv.push(['Elevation', E.isLand(lat * DEG, lon * DEG) ? fmtNum(g) + ' m' : 'sea level']);
+      if (f.type === 'landmark') kv.push(['Height', fmtNum(f.h) + ' m']);
+      if (f.type === 'airport' && f.code) kv.push(['IATA code', f.code]);
+    } else {
+      const nc = nearestCityTo(lat, lon);
+      title = nc && nc.d < 40 ? 'Near ' + nc.f.name : 'Selected location'; sub = nc ? (nc.d < 40 ? '' : 'Nearest city: ' + nc.f.name + ' · ' + fmtDist(nc.d)) + (nc.f.country && nc.d < 400 ? (nc.d < 40 ? '' : ' · ') + nc.f.country : '') : 'Open ocean / remote area';
+      kv.push(['Position', fmtLL(lat, lon)], ['Elevation', E.isLand(lat * DEG, lon * DEG) ? fmtNum(g) + ' m' : 'sea level']);
+      if (nc && nc.d >= 40) kv.push(['Nearest city', nc.f.name + ', ' + fmtDist(nc.d)]);
+    }
+    $('ct').textContent = title; $('cs').textContent = sub; $('ck').innerHTML = kv.map(r => '<span>' + r[0] + '</span><div>' + String(r[1]).replace(/</g, '&lt;') + '</div>').join('');
+    cardTarget = { lat, lon, f };
+    const acts = $('ca'); acts.innerHTML = '';
+    const mk = (t, fn) => { const bt = document.createElement('button'); bt.textContent = t; bt.onclick = fn; acts.appendChild(bt); };
+    mk('Fly here', () => flyToFeature(f || { type: 'point', lat, lon }));
+    mk('Look down', () => E.flyTo({ lat, lon, range: Math.min(st.range, f ? rangeFor(f) : 8), tilt: 0, heading: st.heading / DEG }));
+    mk('Copy coordinates', (ev) => { const txt = lat.toFixed(5) + ', ' + lon.toFixed(5); (navigator.clipboard ? navigator.clipboard.writeText(txt) : Promise.reject()).then(() => { ev.target.textContent = 'Copied'; }, () => { ev.target.textContent = txt; }); });
+    $('card').classList.add('show');
+  }
+  function hideCard() { $('card').classList.remove('show'); }
+  $('cx').onclick = hideCard;
+  function clickAt(x, y) {
+    const f = nearestShown(x, y, 26);
+    if (f) { showCard(f); return; }
+    const h = hitAt(x, y); if (!h.hit) { hideCard(); return; }
+    const ll = E.llDir(h.dir); showCard(null, { lat: ll.lat / DEG, lon: ll.lon / DEG });
+  }
+
+  /* ---------- navigation targets ---------- */
+  function rangeFor(f) {
+    switch (f.type) {
+      case 'country': return f.rank <= 2 ? 3800 : 1800; case 'ocean': return 12000; case 'marine': return 1600 / (1 + (f.rank || 0) * 0.6); case 'land': return 380;
+      case 'city': return clamp(14 + Math.sqrt((f.pop || 1e5) / 1e6) * 24, 12, 90);
+      case 'peak': return 16 + (f.elev || 3000) / 1000 * 2.5; case 'volcano': return 14; case 'airport': return 6; case 'port': return 5;
+      case 'landmark': return clamp((f.h || 50) / 1000 * 3.6, 0.22, 1.6); default: return 8;
+    }
+  }
+  function flyToFeature(f) {
+    const t = f.type === 'landmark' ? 62 : f.type === 'peak' || f.type === 'volcano' ? 66 : f.type === 'city' ? 50 : f.type === 'airport' || f.type === 'port' ? 55 : f.type === 'country' || f.type === 'ocean' || f.type === 'marine' ? 0 : f.type === 'land' ? 30 : 45;
+    const hd = f.type === 'peak' || f.type === 'volcano' ? 200 : f.type === 'landmark' ? 20 : st.heading / DEG;
+    E.flyTo({ lat: f.lat, lon: f.lon, range: rangeFor(f), tilt: t, heading: f.type === 'country' || f.type === 'ocean' ? 0 : hd });
+    closePanels();
+  }
+
+  /* ---------- search ---------- */
+  let index = null;
+  function buildIndex() {
+    index = F.filter(f => f.type !== 'port').map(f => ({ f, k: f.name.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, ''), w: f.type === 'landmark' ? 2e9 : f.type === 'country' ? 1.5e9 : f.type === 'city' ? f.pop : f.type === 'peak' ? 1e6 + f.elev * 100 : f.type === 'ocean' ? 1e9 : f.type === 'volcano' ? 3e5 : f.type === 'airport' ? 1e5 + (f.size === 'large' ? 2e5 : 0) : 5e5 }));
+  }
+  const qEl = $('q'), resEl = $('results'); let resList = [], selI = -1;
+  function runSearch() {
+    const raw = qEl.value.trim(); $('qx').style.display = raw ? '' : 'none';
+    if (!raw) { resEl.style.display = 'none'; resList = []; return; }
+    const m = raw.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
+    resList = [];
+    if (m) { const lat = +m[1], lon = +m[2]; if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) resList.push({ name: lat.toFixed(4) + ', ' + lon.toFixed(4), sub: 'Go to coordinates', f: { type: 'point', lat, lon, name: 'Coordinates' } }); }
+    const q = raw.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+    const A = [], Bm = [];
+    for (const it of index) { const p = it.k.indexOf(q); if (p === 0) A.push(it); else if (p > 0 && (it.k[p - 1] === ' ' || it.k[p - 1] === '-' || q.length > 3)) Bm.push(it); else if (it.f.code && it.f.code.toLowerCase() === q) A.push(it); }
+    A.sort((a, b) => b.w - a.w); Bm.sort((a, b) => b.w - a.w);
+    for (const it of A.concat(Bm).slice(0, 9)) { const f = it.f; resList.push({ name: f.name, sub: typeLabel(f) + (f.country ? ' · ' + f.country : '') + (f.type === 'landmark' ? ' · ' + f.sub : '') + (f.type === 'peak' || f.type === 'volcano' ? (f.elev > 0 ? ' · ' + fmtNum(f.elev) + ' m' : '') : ''), f }); }
+    selI = resList.length ? 0 : -1; renderResults();
+  }
+  function renderResults() {
+    resEl.innerHTML = ''; if (!resList.length) { resEl.style.display = qEl.value.trim() ? 'block' : 'none'; resEl.innerHTML = qEl.value.trim() ? '<div style="cursor:default"><small>No matches</small></div>' : ''; return; }
+    resList.forEach((r, i) => { const d = document.createElement('div'); if (i === selI) d.className = 'sel'; d.innerHTML = '<b></b><small></small>'; d.firstChild.textContent = r.name; d.lastChild.textContent = r.sub; d.onmousedown = (e) => { e.preventDefault(); choose(r); }; resEl.appendChild(d); });
+    resEl.style.display = 'block';
+  }
+  function choose(r) { qEl.value = r.name; resEl.style.display = 'none'; qEl.blur(); interact(); flyToFeature(r.f); if (r.f.type !== 'point') setTimeout(() => showCard(r.f), 900); }
+  qEl.addEventListener('input', runSearch);
+  qEl.addEventListener('focus', () => { if (qEl.value) runSearch(); });
+  qEl.addEventListener('blur', () => setTimeout(() => { resEl.style.display = 'none'; }, 150));
+  qEl.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { selI = Math.min(selI + 1, resList.length - 1); renderResults(); e.preventDefault(); }
+    else if (e.key === 'ArrowUp') { selI = Math.max(selI - 1, 0); renderResults(); e.preventDefault(); }
+    else if (e.key === 'Enter' && resList[selI]) choose(resList[selI]);
+    else if (e.key === 'Escape') { qEl.blur(); }
+  });
+  $('qx').onclick = () => { qEl.value = ''; runSearch(); qEl.focus(); };
+
+  /* ---------- explore / tours ---------- */
+  const TOURS = [
+    ['Natural wonders', [
+      ['Mount Everest', 'Himalaya, Nepal / Tibet', 27.9881, 86.9250, 24, 68, 205],
+      ['Grand Canyon', 'Arizona, USA', 36.1070, -112.1130, 30, 62, 20],
+      ['Matterhorn & the Alps', 'Switzerland / Italy', 45.9766, 7.6585, 14, 70, 330],
+      ['Mount Fuji', 'Honshu, Japan', 35.3606, 138.7274, 26, 60, 190],
+      ['Kilimanjaro', 'Tanzania', -3.0674, 37.3556, 40, 62, 40],
+      ['Great Barrier Reef', 'Queensland, Australia', -18.29, 147.70, 160, 20, 0],
+      ['Iguazu Falls', 'Argentina / Brazil', -25.6953, -54.4367, 5, 60, 150],
+      ['Victoria Falls', 'Zambia / Zimbabwe', -17.9243, 25.8572, 6, 58, 330],
+      ['Ladakh & the Karakoram', 'Kashmir, India', 34.1526, 77.5771, 120, 65, 0],
+      ['Mount Kailash', 'Tibet', 31.0675, 81.3119, 22, 62, 180]]],
+    ['Cities from above', [
+      ['Manhattan', 'New York, USA', 40.7580, -73.9855, 7, 55, 28],
+      ['Dubai', 'UAE', 25.1972, 55.2744, 3.2, 62, 330],
+      ['Paris', 'France', 48.8584, 2.2945, 2.2, 60, 100],
+      ['Mumbai', 'Maharashtra, India', 18.9712, 72.8200, 14, 55, 30],
+      ['Hong Kong', 'China', 22.3000, 114.1700, 22, 60, 340],
+      ['Venice', 'Italy', 45.4375, 12.3358, 12, 40, 0],
+      ['Istanbul & the Bosphorus', 'Türkiye', 41.0370, 28.9850, 22, 55, 40],
+      ['Rio de Janeiro', 'Brazil', -22.9519, -43.2105, 4.5, 62, 240],
+      ['Tokyo', 'Japan', 35.6586, 139.7454, 18, 55, 330],
+      ['Singapore', 'Singapore', 1.2800, 103.8500, 22, 55, 350]]],
+    ['Wonders & landmarks', [
+      ['Taj Mahal', 'Agra, India', 27.1751, 78.0421, 0.62, 58, 80],
+      ['Giza Pyramids', 'Egypt', 29.9792, 31.1342, 1.3, 58, 300],
+      ['Colosseum', 'Rome, Italy', 41.8902, 12.4922, 0.34, 60, 220],
+      ['Sydney Opera House', 'Australia', -33.8568, 151.2153, 0.55, 55, 330],
+      ['Golden Gate Bridge', 'California, USA', 37.8199, -122.4783, 2.4, 60, 60],
+      ['Stonehenge', 'England, UK', 51.1789, -1.8262, 0.24, 60, 40],
+      ['Charminar', 'Hyderabad, India', 17.3616, 78.4747, 0.24, 62, 210]]],
+    ['Fire and ice', [
+      ['Vesuvius', 'Italy', 40.8210, 14.4260, 14, 62, 250],
+      ['Kīlauea & Mauna Loa', 'Hawaiʻi, USA', 19.4069, -155.2834, 80, 60, 250],
+      ['Eyjafjallajökull', 'Iceland', 63.6330, -19.6200, 40, 60, 160],
+      ['Antarctic Peninsula', 'Antarctica', -64.80, -62.60, 600, 45, 0],
+      ['Sahara dunes', 'Algeria', 27.50, 9.50, 1200, 25, 0]]]
+  ];
+  (function buildTours() {
+    const el = $('tours');
+    for (const [h, items] of TOURS) {
+      const hh = document.createElement('h4'); hh.textContent = h; el.appendChild(hh);
+      for (const it of items) { const d = document.createElement('div'); d.className = 't'; d.innerHTML = '<span></span><small></small>'; d.firstChild.textContent = it[0]; d.lastChild.textContent = it[1].split(',')[0]; d.onclick = () => { interact(); E.flyTo({ lat: it[2], lon: it[3], range: it[4], tilt: it[5], heading: it[6] }); if (innerWidth < 700) closePanels(); }; el.appendChild(d); }
+    }
+  })();
+  const closePanels = () => { $('tours').style.display = 'none'; $('panel').style.display = 'none'; $('lay').classList.remove('on'); };
+  $('tourbtn').onclick = () => { const o = $('tours').style.display === 'block'; closePanels(); $('tours').style.display = o ? 'none' : 'block'; };
+  $('lay').onclick = () => { const o = $('panel').style.display === 'block'; closePanels(); $('panel').style.display = o ? 'none' : 'block'; $('lay').classList.toggle('on', !o); };
+  document.querySelectorAll('#panel input[data-l]').forEach(i => i.onchange = () => { E.layers[i.dataset.l] = i.checked; if (i.dataset.l === 'peaks') { E.layers.airports = i.checked; } });
+  document.querySelectorAll('#panel input[data-u]').forEach(i => i.onchange = () => { E.U[i.dataset.u].value = i.checked ? 1 : 0; });
+  document.querySelector('#panel input[data-l=airports]').onchange = (e) => { E.layers.airports = e.target.checked; };
+  $('exag').oninput = (e) => { E.U.uExag.value = +e.target.value; $('ev').textContent = (+e.target.value).toFixed(1) + '×'; };
+  $('autoq').onchange = (e) => { E.autoQuality = e.target.checked; };
+  const hourEl = $('hour');
+  function setHourLabel() { const h = +hourEl.value, hh = Math.floor(h) % 24, mm = Math.round((h % 1) * 60); $('hv').textContent = String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0'); }
+  hourEl.oninput = () => { E.sun.hour = +hourEl.value; E.sun.mode = 'view'; setSunBtn('view'); setHourLabel(); };
+  function setSunBtn(m) { document.querySelectorAll('#panel [data-sun]').forEach(b2 => b2.classList.toggle('on', b2.dataset.sun === m)); $('hrow').style.opacity = m === 'view' ? 1 : .4; }
+  document.querySelectorAll('#panel [data-sun]').forEach(b2 => b2.onclick = () => { E.sun.mode = b2.dataset.sun; setSunBtn(E.sun.mode); });
+  setHourLabel();
+
+  /* ---------- per-frame app hook ---------- */
+  let frameN = 0;
+  E.hooks.push((dt) => {
+    frameN++;
+    if (!touched && E.started) { E.rotateAbout([0, 1, 0], -0.045 * dt * Math.min(1, st.range / 6000)); }
+    $('needle').style.transform = 'rotate(' + (-st.heading) + 'rad)';
+    if (frameN % 2 === 0) updateLabels();
+    if (mouse.dirty || frameN % 15 === 0) { mouse.dirty = false; updateReadout(); }
+    if (frameN % 3 === 0) updateScale();
+    // the compass spin is a lie when the camera is looking straight down at the pole; fine.
+  });
+  $('compass').onclick = () => { interact(); E.flyTo({ dir: st.T, range: st.range, heading: 0, tilt: st.tilt / DEG }); };
+  window.addEventListener('resize', () => { mouse.dirty = true; });
+  E.F = F; E.showCard = showCard; E.flyToFeature = flyToFeature;
+
+  /* ---------- boot ---------- */
+  async function boot() {
+    try {
+      const names = ['countries', 'regions', 'places', 'places2', 'peaks', 'volcanoes', 'airports', 'ports', 'quakes'];
+      let done = 0; const tick = (m) => prog(0.04 + 0.7 * (++done / 24), m);
+      const D = {};
+      const jobs = [];
+      jobs.push(...names.map(n => j('data/' + n + '.json').then(v => { D[n] = v; tick('Loading ' + n + '…'); })));
+      const packNames = ['land', 'lakes', 'rivers', 'urban', 'roads', 'rail', 'borders'];
+      const P = {};
+      jobs.push(...packNames.map(n => b('data/' + n + '.bin').then(v => { P[n] = v; tick('Loading ' + n + '…'); })));
+      let manifest, topo, ov, night, sky;
+      jobs.push(j('img/manifest.json').then(v => { manifest = v; tick('Imagery index…'); }));
+      jobs.push(im('img/etopo16.png').then(v => { topo = v; tick('Elevation…'); }));
+      jobs.push(E.loadTex('img/overview.jpg').then(v => { ov = v; tick('Satellite mosaic…'); }));
+      jobs.push(E.loadTex('img/night.jpg').then(v => { night = v; tick('Night lights…'); }));
+      jobs.push(E.loadTex('img/sky.jpg').then(v => { sky = v; tick('Stars…'); }));
+      await Promise.all(jobs);
+      prog(0.78, 'Building the planet…');
+      await new Promise(r => setTimeout(r, 20));
+      E.setTopo(topo);
+      E.addPeaks(D.peaks.map(p => ({ lat: p[1], lon: p[2], e: p[3] })));
+      E.addPeaks(D.volcanoes.filter(v => v[3] > 0).map(v => ({ lat: v[1], lon: v[2], e: v[3] })));
+      for (const n of ['land', 'lakes', 'rivers', 'urban', 'roads', 'rail']) E.packs[n] = E.parsePack(P[n]);
+      E.buildGlobalMask();
+      const bp = E.parsePack(P.borders); E.buildBorders(bp);
+      E.buildQuakes(D.quakes);
+      for (const t of [ov, night, sky]) { t.wrapS = T3.RepeatWrapping; t.wrapT = T3.ClampToEdgeWrapping; }
+      ov.wrapS = night.wrapS = T3.RepeatWrapping;
+      E.U.uGlob.value = ov; E.U.uNight.value = night; E.skyMat.uniforms.uSky.value = sky;
+      E.setManifest(manifest, null);
+      prog(0.88, 'Placing landmarks…');
+      E.buildLandmarks();
+      ingest(D); buildIndex();
+      E.buildCities(byType.city.map(f => ({ lat: f.lat, lon: f.lon, pop: f.pop, name: f.name })));
+      // opening shot: India from orbit
+      st.T = E.dirLL(21 * DEG, 78.5 * DEG); st.range = st.goal = 15500; st.heading = 0; st.tilt = 0;
+      prog(0.94, 'Rendering…');
+      E.start(); E.started = true;
+      let n = 0; const wait = () => { if (++n > 50 || (E.stats.tiles > 6 && n > 14)) { prog(1, ''); $('load').classList.add('gone'); setTimeout(() => $('load').remove(), 1200); setTimeout(() => toast('Scroll to zoom · drag to move · right-drag (or Ctrl-drag) to tilt & rotate · double-click to dive in', 6500), 1400); } else requestAnimationFrame(wait); };
+      requestAnimationFrame(wait);
+    } catch (err) {
+      console.error(err); $('lmsg').textContent = 'Failed to load: ' + (err && err.message || err); $('lmsg').style.color = '#ff9a8a';
+    }
+  }
+  const T3 = window.THREE;
+  boot();
+})(window.E);
