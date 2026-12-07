@@ -1,25 +1,14 @@
-# Data files PridhviDeck expects
+# Data in this repository
 
-Place these next to `index.html`. Paths are relative to the repository root.
-
-## img/
-
-| File | What it is |
+| Folder | Contents |
 |---|---|
-| `manifest.json` | tile index (already in this repository) |
-| `overview.jpg` | whole-Earth satellite mosaic |
-| `night.jpg` | night-lights image |
-| `sky.jpg` | star background |
-| `etopo16.png` | elevation image (about 8.5 MB; needed at start-up) |
-| `t_*.jpg` | satellite tiles at several zoom levels |
-| `p_*.txt` | elevation or detail tiles |
+| `img/overview.jpg` | whole-Earth satellite mosaic |
+| `img/night.jpg` | night-lights image |
+| `img/sky.jpg` | star background |
+| `img/etopo16.part1` to `part3` | elevation image, stored in three parts and joined by the app |
+| `img/manifest.json` | index of extra detail imagery tiles |
+| `data/*.json` | countries, regions, cities, peaks, volcanoes, airports, ports, earthquakes |
+| `data/*.bin.txt` | land, lakes, rivers, urban areas, roads, railways and borders (compressed, text-encoded) |
+| `data/roads.bin.txt.part1`, `part2` | roads layer, stored in two parts and joined by the app |
 
-## data/
-
-`airports.json`, `borders.bin.txt`, `countries.json`, `lakes.bin.txt`, `land.bin.txt`, `peaks.json`, `places.json`, `places2.json`, `ports.json`, `quakes.json`, `rail.bin.txt`, `regions.json`, `rivers.bin.txt`, `roads.bin.txt`, `urban.bin.txt`, `volcanoes.json`
-
-## How to add them on GitHub
-
-Open the repository, choose Add file, then Upload files, and drag the folders in. GitHub accepts up to 100 files and 25 MB per file in one commit, so upload `img/` tiles in several batches.
-
-The live copy of the app has all of these files.
+All files are loaded by `js/app.js` when the page opens. Sources are listed in [CREDITS.md](CREDITS.md).
