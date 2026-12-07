@@ -6,7 +6,9 @@
   const canvas = $('gl'), st = E.cam;
   const prog = (f, m) => { $('lbar').style.width = (f * 100) + '%'; if (m) $('lmsg').textContent = m; };
   const j = (u) => fetch(u).then(r => { if (!r.ok) throw new Error(u); return r.json(); });
-  const b = (u) => fetch(u + '.txt').then(r => { if (!r.ok) throw new Error(u); return r.text(); }).then(async (t) => { // gzip + base64 packed binary
+  const PARTS = { 'data/roads.bin.txt': 2, 'img/etopo16': 3 };
+  const getParts = async (u, kind) => { const n = PARTS[u]; if (!n) { const r = await fetch(u + (kind === 'img' ? '.png' : '')); if (!r.ok) throw new Error(u); return kind === 'txt' ? r.text() : r.blob(); } const out = []; for (let i = 1; i <= n; i++) { const r = await fetch(u + (kind === 'img' ? '.part' : '.part') + i); if (!r.ok) throw new Error(u); out.push(kind === 'txt' ? await r.text() : await r.blob()); } return kind === 'txt' ? out.join('') : new Blob(out, { type: 'image/png' }); };
+  const b = (u) => getParts(u + '.txt', 'txt').then(async (t) => { // gzip + base64 packed binary
     const bin = atob(t), u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
     return new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
   });
@@ -419,7 +421,7 @@
       jobs.push(...packNames.map(n => b('data/' + n + '.bin').then(v => { P[n] = v; tick('Loading ' + n + '…'); })));
       let manifest, topo, ov, night, sky;
       jobs.push(j('img/manifest.json').then(v => { manifest = v; tick('Imagery index…'); }));
-      jobs.push(im('img/etopo16.png').then(v => { topo = v; tick('Elevation…'); }));
+      jobs.push(getParts('img/etopo16', 'img').then(bl => im(URL.createObjectURL(bl))).then(v => { topo = v; tick('Elevation…'); }));
       jobs.push(E.loadTex('img/overview.jpg').then(v => { ov = v; tick('Satellite mosaic…'); }));
       jobs.push(E.loadTex('img/night.jpg').then(v => { night = v; tick('Night lights…'); }));
       jobs.push(E.loadTex('img/sky.jpg').then(v => { sky = v; tick('Stars…'); }));
