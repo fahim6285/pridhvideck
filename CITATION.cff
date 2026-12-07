@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "PridhviDeck: an interactive 3D Earth globe"
+type: software
+authors:
+  - family-names: Shaik
+    given-names: Fahimuddin
+license: MIT
+repository-code: "https://github.com/fahim6285/pridhvideck"
+date-released: 2026-12-07
