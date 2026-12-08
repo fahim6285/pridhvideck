@@ -1,5 +1,7 @@
 # PridhviDeck
 
+![PridhviDeck preview](docs/preview.jpg)
+
 An interactive 3D Earth globe that zooms from space down to street level, with satellite imagery, night lights, elevation, borders, rivers, roads, railways, cities, airports, ports, volcanoes, peaks and recent earthquakes.
 
 **Live app: [fahim6285.github.io/pridhvideck](https://fahim6285.github.io/pridhvideck/)** (opens in any modern browser, nothing to install)
