@@ -190,7 +190,8 @@
     keys.add(e.key.toLowerCase()); interact();
     if (e.key === 'n' || e.key === 'N') E.flyTo({ dir: st.T, range: st.range, heading: 0, tilt: st.tilt / DEG });
     if (e.key === 'r' || e.key === 'R') E.flyTo({ dir: st.T, range: st.range, heading: st.heading / DEG, tilt: 0 });
-    if (e.key === 'Escape') { hideCard(); closePanels(); }
+    if (e.key === 'Escape') { hideCard(); closePanels(); seqToken++; capHide(); setPinMode(false); }
+    if ((e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.metaKey) dropAtMouse();
   });
   window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
   E.hooks.push((dt) => {
@@ -268,12 +269,14 @@
     const mk = (t, fn) => { const bt = document.createElement('button'); bt.textContent = t; bt.onclick = fn; acts.appendChild(bt); };
     mk('Fly here', () => flyToFeature(f || { type: 'point', lat, lon }));
     mk('Look down', () => E.flyTo({ lat, lon, range: Math.min(st.range, f ? rangeFor(f) : 8), tilt: 0, heading: st.heading / DEG }));
+    mk('Drop pin', () => { addPin(lat, lon, f && f.type !== 'point' ? f.name : ''); });
     mk('Copy coordinates', (ev) => { const txt = lat.toFixed(5) + ', ' + lon.toFixed(5); (navigator.clipboard ? navigator.clipboard.writeText(txt) : Promise.reject()).then(() => { ev.target.textContent = 'Copied'; }, () => { ev.target.textContent = txt; }); });
     $('card').classList.add('show');
   }
   function hideCard() { $('card').classList.remove('show'); }
   $('cx').onclick = hideCard;
   function clickAt(x, y) {
+    if (pinMode) { const h0 = hitAt(x, y); if (h0.hit) { const l0 = E.llDir(h0.dir); addPin(l0.lat / DEG, l0.lon / DEG); } setPinMode(false); return; }
     const f = nearestShown(x, y, 26);
     if (f) { showCard(f); return; }
     const h = hitAt(x, y); if (!h.hit) { hideCard(); return; }
@@ -307,7 +310,9 @@
     if (!raw) { resEl.style.display = 'none'; resList = []; return; }
     const m = raw.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
     resList = [];
-    if (m) { const lat = +m[1], lon = +m[2]; if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) resList.push({ name: lat.toFixed(4) + ', ' + lon.toFixed(4), sub: 'Go to coordinates', f: { type: 'point', lat, lon, name: 'Coordinates' } }); }
+    const dm = parseDMS(raw);
+    if (dm) resList.push({ name: fmtDMS(dm.lat, dm.lon), sub: 'Go to coordinates · drops a pin', f: { type: 'point', lat: dm.lat, lon: dm.lon, name: 'Coordinates' } });
+    else if (m) { const lat = +m[1], lon = +m[2]; if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) resList.push({ name: lat.toFixed(4) + ', ' + lon.toFixed(4), sub: 'Go to coordinates', f: { type: 'point', lat, lon, name: 'Coordinates' } }); }
     const q = raw.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
     const A = [], Bm = [];
     for (const it of index) { const p = it.k.indexOf(q); if (p === 0) A.push(it); else if (p > 0 && (it.k[p - 1] === ' ' || it.k[p - 1] === '-' || q.length > 3)) Bm.push(it); else if (it.f.code && it.f.code.toLowerCase() === q) A.push(it); }
@@ -320,7 +325,7 @@
     resList.forEach((r, i) => { const d = document.createElement('div'); if (i === selI) d.className = 'sel'; d.innerHTML = '<b></b><small></small>'; d.firstChild.textContent = r.name; d.lastChild.textContent = r.sub; d.onmousedown = (e) => { e.preventDefault(); choose(r); }; resEl.appendChild(d); });
     resEl.style.display = 'block';
   }
-  function choose(r) { qEl.value = r.name; resEl.style.display = 'none'; qEl.blur(); interact(); flyToFeature(r.f); if (r.f.type !== 'point') setTimeout(() => showCard(r.f), 900); }
+  function choose(r) { qEl.value = r.name; resEl.style.display = 'none'; qEl.blur(); interact(); if (r.f.name === 'Coordinates') { addPin(r.f.lat, r.f.lon, '', true); E.flyTo({ lat: r.f.lat, lon: r.f.lon, range: 3, tilt: 0, heading: 0 }); closePanels(); return; } flyToFeature(r.f); if (r.f.type !== 'point') setTimeout(() => showCard(r.f), 900); }
   qEl.addEventListener('input', runSearch);
   qEl.addEventListener('focus', () => { if (qEl.value) runSearch(); });
   qEl.addEventListener('blur', () => setTimeout(() => { resEl.style.display = 'none'; }, 150));
@@ -406,7 +411,121 @@
   });
   $('compass').onclick = () => { interact(); E.flyTo({ dir: st.T, range: st.range, heading: 0, tilt: st.tilt / DEG }); };
   window.addEventListener('resize', () => { mouse.dirty = true; });
-  E.F = F; E.showCard = showCard; E.flyToFeature = flyToFeature;
+
+  /* ---------- pins, DMS, reveal fly-out, Hidden Earth ---------- */
+  function dms(v, pos, neg) {
+    const a = Math.abs(v); let d = Math.floor(a), m = Math.floor((a - d) * 60), sec = Math.round(((a - d) * 60 - m) * 60 * 10) / 10;
+    if (sec >= 60) { sec = 0; m++; } if (m >= 60) { m = 0; d++; }
+    return d + '°' + String(m).padStart(2, '0') + "'" + sec.toFixed(1).padStart(4, '0') + '"' + (v >= 0 ? pos : neg);
+  }
+  function fmtDMS(lat, lon) { return dms(lat, 'N', 'S') + ' ' + dms(lon, 'E', 'W'); }
+  function parseDMS(t) {
+    t = t.replace(/[′’']/g, "'").replace(/[″”"]/g, '"');
+    let m = t.match(/(\d+(?:\.\d+)?)\s*°?\s*(?:(\d+(?:\.\d+)?)\s*'?\s*)?(?:(\d+(?:\.\d+)?)\s*"?\s*)?([NSns])\b[\s,;]*(\d+(?:\.\d+)?)\s*°?\s*(?:(\d+(?:\.\d+)?)\s*'?\s*)?(?:(\d+(?:\.\d+)?)\s*"?\s*)?([EWew])\b/);
+    if (!m) return null;
+    const lat = (+m[1] + (+m[2] || 0) / 60 + (+m[3] || 0) / 3600) * (/s/i.test(m[4]) ? -1 : 1);
+    const lon = (+m[5] + (+m[6] || 0) / 60 + (+m[7] || 0) / 3600) * (/w/i.test(m[8]) ? -1 : 1);
+    return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : null;
+  }
+  const pinsEl = document.createElement('div'); pinsEl.id = 'pins'; labelsEl.after(pinsEl);
+  const pins = [];
+  const PIN_SVG = '<svg viewBox="0 0 22 32"><path d="M11 31C11 31 1.5 19.5 1.5 11.5a9.5 9.5 0 0119 0C20.5 19.5 11 31 11 31z" fill="#ea3d33" stroke="#fff" stroke-width="1.6"/><circle cx="11" cy="11.5" r="3.6" fill="#7a1410"/></svg>';
+  function addPin(lat, lon, title, temp) {
+    const el = document.createElement('div'); el.className = 'pin';
+    el.innerHTML = '<div class="pc"><b></b><span></span><u title="Remove pin">×</u></div>' + PIN_SVG;
+    const p = { lat, lon, dir: E.dirLL(lat * DEG, lon * DEG), el, temp: !!temp };
+    el.querySelector('b').textContent = title || ''; el.querySelector('b').style.display = title ? '' : 'none';
+    el.querySelector('span').textContent = fmtDMS(lat, lon);
+    el.querySelector('u').onclick = (ev) => { ev.stopPropagation(); removePin(p); };
+    el.querySelector('.pc').onclick = () => showCard(null, { lat, lon });
+    pinsEl.appendChild(el); pins.push(p); return p;
+  }
+  function removePin(p) { const i = pins.indexOf(p); if (i >= 0) pins.splice(i, 1); p.el.remove(); }
+  function clearPins(onlyTemp) { for (const p of pins.slice()) if (!onlyTemp || p.temp) removePin(p); }
+  let pinMode = false;
+  function setPinMode(on) { pinMode = on; $('pinbtn').classList.toggle('on', on); canvas.style.cursor = on ? 'crosshair' : ''; if (on) toast('Click anywhere on the globe to drop a pin', 3500); }
+  $('pinbtn').onclick = () => { interact(); setPinMode(!pinMode); };
+  $('clrpins').onclick = () => clearPins(false);
+  function dropAtMouse() { const h = hitAt(mouse.x, mouse.y); if (!h.hit) return; const ll = E.llDir(h.dir); addPin(ll.lat / DEG, ll.lon / DEG); }
+  E.hooks.push(() => {
+    if (!pins.length) return;
+    for (const p of pins) {
+      if (p.h === undefined || frameN % 20 === 0) p.h = st.range < 800 ? E.groundKm(p.lat * DEG, p.lon * DEG, 0.4) : 0;
+      const k = R + Math.max(p.h, 0) * st.exag, P = [p.dir[0] * k, p.dir[1] * k, p.dir[2] * k];
+      let show = E.visibleFromCam(P), q = null;
+      if (show) { q = E.project(P); show = q.ok; }
+      if (show && V.dot(p.dir, V.norm(V.sub(st.C, P))) < 0.05) show = false;
+      if (!show) { if (p.el.style.display !== 'none') p.el.style.display = 'none'; continue; }
+      p.el.style.display = 'block'; p.el.style.transform = 'translate(' + q.x.toFixed(1) + 'px,' + q.y.toFixed(1) + 'px)';
+    }
+  });
+
+  /* caption + reveal sequence */
+  const capEl = $('cap');
+  function capShow(t, d, n) { $('cap-t').textContent = t; $('cap-d').textContent = d || ''; $('cap-n').textContent = n || ''; capEl.classList.add('show'); }
+  function capHide() { capEl.classList.remove('show'); }
+  let seqToken = 0;
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  async function flyWait(o, tok) { E.flyTo(o); await sleep(90); while (st.fly && tok === seqToken) await sleep(90); return tok === seqToken; }
+  const OUT_RANGE = 1700;
+  async function reveal(it, tok, n) {
+    const [name, blurb, lat, lon, range] = it;
+    clearPins(true); hideCard(); capHide();
+    if (!(await flyWait({ lat, lon, range, tilt: 0, heading: 0 }, tok))) return false;
+    const p = addPin(lat, lon, name, true);
+    capShow(name, blurb, n);
+    await sleep(4200); if (tok !== seqToken) return false;
+    if ($('revchk').checked) {
+      capShow(name, 'Zooming out…', n);
+      if (!(await flyWait({ lat, lon, range: OUT_RANGE, tilt: 0, heading: 0 }, tok))) return false;
+      await sleep(2600);
+    }
+    return tok === seqToken;
+  }
+  function runOne(it) { interact(); closePanels(); const tok = ++seqToken; reveal(it, tok, '').then((ok) => { if (ok) capHide(); }); }
+  async function playAll() {
+    interact(); closePanels(); const tok = ++seqToken; toast('Hidden Earth tour — tap, drag or press Esc to stop', 4000);
+    for (let i = 0; i < HIDDEN.length; i++) { if (!(await reveal(HIDDEN[i], tok, (i + 1) + ' / ' + HIDDEN.length))) return; }
+    capHide();
+  }
+  canvas.addEventListener('pointerdown', () => { seqToken++; });
+  canvas.addEventListener('wheel', () => { seqToken++; }, { passive: true });
+  const HIDDEN = [
+    ['Spot from the reel', 'The coordinates shown in the Hidden Earth clip, in the Mojave desert near the Nevada–California border. PridhviDeck has no close-up imagery here, so look at the terrain and roads.', 35.68233, -115.38147, 2.5],
+    ['Groom Lake (Area 51)', 'Dry lakebed and runways of the restricted Nevada Test and Training Range base.', 37.2350, -115.8111, 7],
+    ['Nazca Lines', 'Giant ancient geoglyphs scratched into the Peruvian desert floor.', -14.6925, -75.1486, 3],
+    ['Richat Structure', 'The "Eye of the Sahara": a 40 km ring of eroded rock in Mauritania.', 21.1244, -11.4010, 90],
+    ['Darvaza gas crater', 'A collapsed gas-drilling site in Turkmenistan that has burned for decades.', 40.2525, 58.4396, 1.2],
+    ['Great Blue Hole', 'A 300 m wide marine sinkhole off the coast of Belize.', 17.3157, -87.5346, 3],
+    ['Spotted Lake', 'Mineral-rich lake in British Columbia that dries into coloured spots.', 49.0775, -119.5683, 1.5],
+    ['Lake Natron', 'Alkaline soda lake in Tanzania that turns red with microbes.', -2.4167, 36.0, 40],
+    ['Grand Prismatic Spring', 'Yellowstone’s rainbow hot spring, about 90 m across.', 44.5250, -110.8380, 0.8],
+    ['Salar de Uyuni', 'The world’s largest salt flat, in Bolivia, roughly 10,000 km².', -20.1338, -67.4891, 160],
+    ['Bingham Canyon Mine', 'A copper pit mine in Utah, over 1 km deep and 4 km wide.', 40.5230, -112.1500, 7],
+    ['Lake Hillier', 'A naturally pink lake on Middle Island, Western Australia.', -34.0951, 123.2037, 3],
+    ['Dallol', 'Acid hot springs and salt formations in Ethiopia’s Danakil Depression.', 14.2417, 40.2989, 6],
+    ['Manicouagan Reservoir', 'A ring-shaped lake filling an ancient impact crater in Quebec.', 51.3833, -68.7, 170],
+    ['Meteor Crater', 'A 1.2 km wide impact crater in the Arizona desert.', 35.0275, -111.0225, 3],
+    ['Moynaq, Aral Sea', 'A former port left far from the shore as the Aral Sea shrank.', 43.7683, 59.0211, 45],
+    ['Svalbard Global Seed Vault', 'A seed backup vault dug into a mountain on Spitsbergen.', 78.2356, 15.4914, 8],
+    ['Palm Jumeirah', 'An artificial palm-shaped island off Dubai.', 25.1124, 55.1390, 9],
+    ['Zhangye Danxia', 'Striped red sandstone hills in Gansu, China.', 38.95, 100.15, 28],
+    ['Pamukkale', 'White travertine terraces formed by hot springs in Türkiye.', 37.9204, 29.1187, 3],
+    ['Lonar Crater', 'A meteorite crater lake in Maharashtra, India, about 1.8 km across.', 19.9760, 76.5083, 4],
+    ['Great Rann of Kutch', 'A vast seasonal salt marsh in Gujarat, India that floods each monsoon.', 23.8333, 69.6667, 130],
+    ['Blood Falls', 'Iron-rich brine seeping from a glacier in Antarctica’s Dry Valleys.', -77.7233, 162.2681, 4]
+  ];
+  (function buildHidden() {
+    const el = $('tours'), wrap = document.createElement('div');
+    const hh = document.createElement('h4'); hh.textContent = 'Hidden Earth'; wrap.appendChild(hh);
+    const ctl = document.createElement('div'); ctl.className = 'hctl';
+    ctl.innerHTML = '<button id="playall">▶ Play all</button><label><input type="checkbox" id="revchk" checked> Zoom out after</label>';
+    wrap.appendChild(ctl);
+    for (const it of HIDDEN) { const d = document.createElement('div'); d.className = 't'; d.innerHTML = '<span></span><small></small>'; d.firstChild.textContent = it[0]; d.lastChild.textContent = fmtDMS(it[2], it[3]).split(' ')[0]; d.onclick = () => runOne(it); wrap.appendChild(d); }
+    el.insertBefore(wrap, el.firstChild);
+    wrap.querySelector('#playall').onclick = playAll;
+  })();
+  E.F = F; E.showCard = showCard; E.addPin = addPin; E.flyToFeature = flyToFeature;
 
   /* ---------- boot ---------- */
   async function boot() {
