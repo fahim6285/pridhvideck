@@ -147,7 +147,7 @@ html,body{font:13px/1.4 'Overpass',system-ui,sans-serif}
 .lb.country{font-family:'Fraunces',serif;letter-spacing:.18em}
 .lb.ocean,.lb.marine{font-family:'Fraunces',serif}
 </style>
-</head>
+<style id="plain">@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}</style></head>
 <body>
 <canvas id="gl" tabindex="0"></canvas>
 <div id="labels"></div>
@@ -202,5 +202,5 @@ html,body{font:13px/1.4 'Overpass',system-ui,sans-serif}
 <script src="js/engine.js"></script>
 <script src="js/models.js"></script>
 <script src="js/app.js"></script>
-</body>
+<script id="errguard">(function(){var shown=0;function say(){if(shown++)return;var d=document.createElement('div');d.setAttribute('role','alert');d.style.cssText='position:fixed;left:12px;bottom:12px;max-width:340px;z-index:99999;background:#222;color:#fff;font:13px/1.4 system-ui,sans-serif;padding:10px 14px;border-radius:3px';d.textContent='Something went wrong in this page. Reload it to continue. Your files stay on your device.';d.onclick=function(){d.remove();shown=0};document.body.appendChild(d)}addEventListener('error',function(e){if(e&&e.target&&e.target!==window)return;say()});addEventListener('unhandledrejection',say)})();</script></body>
 </html>
